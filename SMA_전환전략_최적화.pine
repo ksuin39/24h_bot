@@ -1,0 +1,95 @@
+//@version=5
+// 최적화 결과 반영: 4시간봉 차트 권장 · 수수료 0.05% 포함 (걸어가며 검증으로 고른 설정)
+strategy("SMA 전환 및 꺾임 익절 전략 (롱 & 숏) - 최적화", overlay = true, default_qty_type = strategy.percent_of_equity, default_qty_value = 100, commission_type = strategy.commission.percent, commission_value = 0.05)
+
+// 1. 파라미터 설정
+sma_len         = input.int(250, title="장기 이평선 (SMA)", minval=1)
+smooth_len      = input.int(5, title="노이즈 필터링 기간 (단기 EMA)", minval=1)
+confirm_bars    = input.int(2, title="돌파/이탈 확정 봉 개수", minval=1)
+reversal_thresh = input.float(5.0, title="괴리율 피크 대비 반전 익절 기준 (%p)", step=0.1)
+
+// 2. 이평선 및 평활화 괴리율 계산
+sma_val   = ta.sma(close, sma_len)
+price_val = ta.ema(close, smooth_len)
+
+// 노이즈 제거 스무딩 괴리율 (%)
+disparity = not na(sma_val) and sma_val != 0 ? ((price_val - sma_val) / sma_val) * 100 : na
+
+// 괴리율 기울기 (1봉 전 대비 변화량)
+disparity_slope = ta.change(disparity)
+
+// 3. 차트 플롯 및 영역 음영
+p_sma   = plot(sma_val, title="SMA 200", color=color.blue, linewidth=2)
+p_price = plot(price_val, title="Smoothed Price", display=display.none)
+
+is_above   = price_val > sma_val
+fill_color = is_above ? color.new(color.teal, 80) : color.new(color.maroon, 80)
+fill(p_price, p_sma, color=fill_color, title="전환 영역 음영")
+
+// 4. 진입 조건 (N개 봉 확정 필터)
+bars_above = ta.barssince(not is_above)
+bars_below = ta.barssince(is_above)
+
+// 롱 진입: 선 아래에서 위로 전환 후 N봉 확정
+long_condition  = (bars_above == confirm_bars)
+// 숏 진입: 선 위에서 아래로 전환 후 N봉 확정
+short_condition = (bars_below == confirm_bars)
+
+// 5. 포지션 유지 중 괴리율 고점/저점 추적 변수
+var float peak_disparity   = na // 롱용 최고점
+var float trough_disparity = na // 숏용 최저점
+
+// 롱 보유 시 최고점 추적
+if strategy.position_size > 0
+    peak_disparity := math.max(nz(peak_disparity, disparity), disparity)
+else
+    peak_disparity := na
+
+// 숏 보유 시 최저점 추적
+if strategy.position_size < 0
+    trough_disparity := math.min(nz(trough_disparity, disparity), disparity)
+else
+    trough_disparity := na
+
+// 6. 익절 및 청산 조건 정의
+// [롱 청산] 고점 찍고 하락 반전(기울기 <= 0) 및 고점 대비 설정값 하락
+tp_long_condition   = (strategy.position_size > 0) and (disparity_slope <= 0) and (peak_disparity - disparity >= reversal_thresh)
+// 200선 아래로 재이탈 시 손절/기본 청산
+stop_long_condition = ta.crossunder(price_val, sma_val)
+
+// [숏 청산] 저점 찍고 상승 반전(기울기 >= 0) 및 저점 대비 설정값 반등
+tp_short_condition   = (strategy.position_size < 0) and (disparity_slope >= 0) and (disparity - trough_disparity >= reversal_thresh)
+// 200선 위로 재돌파 시 손절/기본 청산
+stop_short_condition = ta.crossover(price_val, sma_val)
+
+// 7. 주문 실행
+if not na(sma_val)
+    // --- 롱 진입 & 청산 ---
+    if long_condition and strategy.position_size == 0
+        strategy.entry("Long", strategy.long, comment="안정 전환 롱 진입")
+
+    if tp_long_condition
+        strategy.close("Long", comment="롱 고점 꺾임 익절")
+        peak_disparity := na
+
+    if stop_long_condition
+        strategy.close("Long", comment="롱 200선 이탈 청산")
+        peak_disparity := na
+
+    // --- 숏 진입 & 청산 ---
+    if short_condition and strategy.position_size == 0
+        strategy.entry("Short", strategy.short, comment="안정 전환 숏 진입")
+
+    if tp_short_condition
+        strategy.close("Short", comment="숏 저점 반등 익절")
+        trough_disparity := na
+
+    if stop_short_condition
+        strategy.close("Short", comment="숏 200선 돌파 청산")
+        trough_disparity := na
+
+// 8. 시각화 신호 마커
+plotshape(long_condition and strategy.position_size == 0, title="롱 진입", style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small)
+plotshape(short_condition and strategy.position_size == 0, title="숏 진입", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small)
+plotshape(tp_long_condition, title="롱 익절", style=shape.xcross, location=location.abovebar, color=color.lime, size=size.tiny)
+plotshape(tp_short_condition, title="숏 익절", style=shape.xcross, location=location.belowbar, color=color.orange, size=size.tiny)
