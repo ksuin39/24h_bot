@@ -63,7 +63,7 @@ def sma_curve(op, cl, s, e, conf, thr, fee, i0):
 
 # ---------------- B: 눌림목 슬리브 ----------------
 @njit(cache=True)
-def hyb_curve(op, hi, lo, cl, rsi, reg, thr, mult, red, maxexp, stop, flip_exit, fee, i0):
+def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_exit, fee, i0):
     n = len(cl); out = np.ones(n)
     bf = maxexp / (1 + mult + mult ** 2 + mult ** 3)
     cash = 1.0; side = 0; U = 0.0; cost = 0.0; ntr = 0
@@ -140,9 +140,9 @@ def hyb_curve(op, hi, lo, cl, rsi, reg, thr, mult, red, maxexp, stop, flip_exit,
                 sig = (cl[t] < op[t] and cl[t-1] > op[t-1] and cl[t-2] > op[t-2] and cl[t-3] > op[t-3]
                        and rsi[t-1] >= thr and rsi[t-2] >= thr and rsi[t-3] >= thr)
                 bd = (cl[t-1] - op[t-1]) + (cl[t-2] - op[t-2]) + (cl[t-3] - op[t-3])
-            if sig and (side == 0 or side == r) and ntr < 4 and not pexit:
+            if sig and qm[t] > 0 and (side == 0 or side == r) and ntr < 4 and not pexit:
                 body = bd
-                S = op[t - 3]; pside = r; pq = eq * bf * mult ** ntr / cl[t]; pend = True
+                S = op[t - 3]; pside = r; pq = eq * bf * mult ** ntr / cl[t] * qm[t]; pend = True
         if side != 0:
             avg = cost / U
             L = avg + side * body * (red if ntr > 1 else 1.0); exit_on = True
@@ -182,14 +182,15 @@ def curve_A(coin, period, p):
     return pd.Series(out[i0:i1], index=D4.index[i0:i1] + pd.Timedelta(hours=4))
 
 
-def curve_B(coin, period, p, reg_p):
+def curve_B(coin, period, p, reg_p, qm=None):
     c = coin_data(coin); H = c["H"]; op, hi, lo, cl = c["h"]
     i0 = int((H.index < period[0]).sum()); i1 = int((H.index < period[1]).sum())
     key = (coin,) + tuple(reg_p)
     if key not in REG: REG[key] = regime_1h(coin, *reg_p)
     reg = REG[key]
     thr, mult, red, maxexp, stop, flip = p
-    out, ntp, nst, nfl = hyb_curve(op[:i1], hi[:i1], lo[:i1], cl[:i1], c["rsi"][:i1], reg[:i1], thr, mult, red, maxexp, stop, flip, FEE_B, i0)
+    if qm is None: qm = np.ones(len(cl))
+    out, ntp, nst, nfl = hyb_curve(op[:i1], hi[:i1], lo[:i1], cl[:i1], c["rsi"][:i1], reg[:i1], qm[:i1], thr, mult, red, maxexp, stop, flip, FEE_B, i0)
     return pd.Series(out[i0:i1], index=H.index[i0:i1] + pd.Timedelta(hours=1)), (ntp, nst, nfl)
 
 
