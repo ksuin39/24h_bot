@@ -63,13 +63,14 @@ def sma_curve(op, cl, s, e, conf, thr, fee, i0):
 
 # ---------------- B: 눌림목 슬리브 ----------------
 @njit(cache=True)
-def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_exit, fee, i0):
+def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_exit, fee, i0, estop=1.0, mm=0.0):
     n = len(cl); out = np.ones(n)
     bf = maxexp / (1 + mult + mult ** 2 + mult ** 3)
     cash = 1.0; side = 0; U = 0.0; cost = 0.0; ntr = 0
     pend = False; pside = 0; S = 0.0; pq = 0.0
     exit_on = False; L = 0.0; body = 0.0; pexit = False; dead = False
-    n_tp = 0; n_stop = 0; n_flip = 0
+    n_tp = 0; n_stop = 0; n_flip = 0; eq_ep = 1.0
+    sides = np.zeros(n); ntrs = np.zeros(n); avgs = np.zeros(n)
     seg = np.zeros(4)
     for t in range(i0, n):
         if dead:
@@ -96,8 +97,10 @@ def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_e
                         best = S; kind = 1
                     if side == 1 and exit_on and L <= b and (kind == 0 or L < best):
                         best = L; kind = 2
-                    if side == -1 and stop < 1.0:
-                        sp = cost / U * (1 + stop)
+                    if side == -1 and (stop < 1.0 or estop < 1.0):
+                        sp = cost / U * (1 + stop) if stop < 1.0 else 1e300
+                        if estop < 1.0:
+                            sp = min(sp, (cash - eq_ep * (1 - estop)) / U)
                         if sp <= b and (kind == 0 or sp < best):
                             best = sp; kind = 3
                     if kind == 0: break
@@ -107,13 +110,16 @@ def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_e
                         best = S; kind = 1
                     if side == -1 and exit_on and L >= b and (kind == 0 or L > best):
                         best = L; kind = 2
-                    if side == 1 and stop < 1.0:
-                        sp = cost / U * (1 - stop)
+                    if side == 1 and (stop < 1.0 or estop < 1.0):
+                        sp = cost / U * (1 - stop) if stop < 1.0 else -1e300
+                        if estop < 1.0:
+                            sp = max(sp, (eq_ep * (1 - estop) - cash) / U)
                         if sp >= b and (kind == 0 or sp > best):
                             best = sp; kind = 3
                     if kind == 0: break
                     p = min(a, best)
                 if kind == 1:
+                    if side == 0: eq_ep = cash
                     cash -= pside * pq * p + fee * pq * p
                     side = pside; U += pq; cost += pq * p; ntr += 1; pend = False
                 else:
@@ -121,11 +127,12 @@ def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_e
                     side = 0; U = 0.0; cost = 0.0; ntr = 0; exit_on = False
                     if kind == 2: n_tp += 1
                     else: n_stop += 1
-            if side != 0 and cash + side * U * b <= 0:
+            if side != 0 and cash + side * U * b <= mm * U * b:
                 dead = True; break
         if dead:
             out[t] = 0.0; continue
         eq = cash + side * U * cl[t]
+        sides[t] = side; ntrs[t] = ntr; avgs[t] = cost / U if U > 0 else 0.0
         r = reg[t]
         if side != 0 and flip_exit and r != side:
             pexit = True
@@ -147,7 +154,7 @@ def hyb_curve(op, hi, lo, cl, rsi, reg, qm, thr, mult, red, maxexp, stop, flip_e
             avg = cost / U
             L = avg + side * body * (red if ntr > 1 else 1.0); exit_on = True
         out[t] = eq
-    return out, n_tp, n_stop, n_flip
+    return out, n_tp, n_stop, n_flip, sides, ntrs, avgs
 
 
 # ---------------- 데이터 ----------------
@@ -182,7 +189,7 @@ def curve_A(coin, period, p):
     return pd.Series(out[i0:i1], index=D4.index[i0:i1] + pd.Timedelta(hours=4))
 
 
-def curve_B(coin, period, p, reg_p, qm=None):
+def curve_B(coin, period, p, reg_p, qm=None, estop=1.0, mm=0.0, diag=False):
     c = coin_data(coin); H = c["H"]; op, hi, lo, cl = c["h"]
     i0 = int((H.index < period[0]).sum()); i1 = int((H.index < period[1]).sum())
     key = (coin,) + tuple(reg_p)
@@ -190,7 +197,10 @@ def curve_B(coin, period, p, reg_p, qm=None):
     reg = REG[key]
     thr, mult, red, maxexp, stop, flip = p
     if qm is None: qm = np.ones(len(cl))
-    out, ntp, nst, nfl = hyb_curve(op[:i1], hi[:i1], lo[:i1], cl[:i1], c["rsi"][:i1], reg[:i1], qm[:i1], thr, mult, red, maxexp, stop, flip, FEE_B, i0)
+    out, ntp, nst, nfl, sd, nt, av = hyb_curve(op[:i1], hi[:i1], lo[:i1], cl[:i1], c["rsi"][:i1], reg[:i1], qm[:i1], thr, mult, red, maxexp, stop, flip, FEE_B, i0, estop, mm)
+    if diag:
+        return pd.DataFrame({"equity": out[i0:i1], "side": sd[i0:i1], "ntr": nt[i0:i1], "avg": av[i0:i1], "close": cl[i0:i1],
+                             "high": hi[i0:i1], "low": lo[i0:i1], "reg": reg[i0:i1]}, index=H.index[i0:i1] + pd.Timedelta(hours=1))
     return pd.Series(out[i0:i1], index=H.index[i0:i1] + pd.Timedelta(hours=1)), (ntp, nst, nfl)
 
 
