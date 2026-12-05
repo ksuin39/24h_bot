@@ -1,0 +1,68 @@
+//@version=6
+// 추세 눌림목 마틴 (통합 전략의 B 슬리브) — 1시간봉 차트용
+// - 방향: 4시간봉 EMA3 vs SMA100 (직전에 끝난 4시간봉 기준, 미래 정보 없음)
+// - 상승 추세: 음봉3 뒤 양봉 → 첫 음봉 시가까지 올라오면 롱 / 하락 추세: 양봉3 뒤 음봉 → 첫 양봉 시가까지 내려오면 숏
+// - 물타기 최대 4번 (배수 2.5), 크기 = 자산 비율 (4번 다 물타면 총 4배)
+// - 익절: 평단 ± 몸통합 (물타기 후 0.8배) / 추세가 뒤집히면 다음 봉 시가에 전부 청산 (마틴 파산 방지 핵심)
+// 백테스트(5코인, 25.12~26.11 하락장, 학습 기간과 분리): 1,000만 → 1,082만, 월말 최대낙폭 -5%
+strategy("추세 눌림목 마틴 (롱&숏)", overlay=true, initial_capital=10000, pyramiding=4,
+     commission_type=strategy.commission.percent, commission_value=0.04, margin_long=25, margin_short=25)
+
+// ── 입력 ──
+htf        = input.timeframe("240", "추세 판단 시간봉")
+trendSma   = input.int(100, "추세 SMA 길이")
+trendEma   = input.int(3, "추세 EMA 길이")
+rsiLen     = input.int(14, "RSI 기간")
+rsiMid     = input.float(50, "RSI 기준 (숏: 이상 / 롱: 100-기준 이하)")
+mult       = input.float(2.5, "마틴 배수", step=0.1)
+tpRed      = input.float(0.8, "물타기 후 익절폭 축소", step=0.05)
+maxExp     = input.float(4.0, "4번 다 물탔을 때 총 노출(배)", step=0.5)
+flipExit   = input.bool(true, "추세 반전 시 청산")
+
+// ── 4시간봉 추세 (직전 완성봉) ──
+[s4, e4] = request.security(syminfo.tickerid, htf, [ta.sma(close, trendSma)[1], ta.ema(close, trendEma)[1]], lookahead=barmerge.lookahead_on)
+regime = na(s4) or na(e4) ? 0 : e4 > s4 ? 1 : -1
+bgcolor(regime == 1 ? color.new(color.teal, 92) : regime == -1 ? color.new(color.maroon, 92) : na, title="추세 배경")
+
+// ── 신호 ──
+rsi = ta.rsi(close, rsiLen)
+bull(i) => close[i] > open[i]
+bear(i) => close[i] < open[i]
+longSig  = regime == 1  and bull(0) and bear(1) and bear(2) and bear(3) and rsi[1] <= 100 - rsiMid and rsi[2] <= 100 - rsiMid and rsi[3] <= 100 - rsiMid
+shortSig = regime == -1 and bear(0) and bull(1) and bull(2) and bull(3) and rsi[1] >= rsiMid and rsi[2] >= rsiMid and rsi[3] >= rsiMid
+
+var float body = na
+baseFrac = maxExp / (1 + mult + math.pow(mult, 2) + math.pow(mult, 3))
+n = strategy.opentrades
+
+// ── 추세 반전: 반대 방향 대기주문 취소 + 포지션 청산 ──
+if regime != 1
+    strategy.cancel("L")
+if regime != -1
+    strategy.cancel("S")
+exitNow = flipExit and ((strategy.position_size > 0 and regime != 1) or (strategy.position_size < 0 and regime != -1))
+if exitNow
+    strategy.close_all(comment="추세 반전 청산")
+
+// ── 진입 (스탑 주문) ──
+if not exitNow and n < 4
+    qty = strategy.equity * baseFrac * math.pow(mult, n) / close
+    if longSig and strategy.position_size >= 0
+        body := (open[1] - close[1]) + (open[2] - close[2]) + (open[3] - close[3])
+        strategy.entry("L", strategy.long, qty=qty, stop=open[3], comment="눌림 롱 " + str.tostring(n + 1))
+    if shortSig and strategy.position_size <= 0
+        body := (close[1] - open[1]) + (close[2] - open[2]) + (close[3] - open[3])
+        strategy.entry("S", strategy.short, qty=qty, stop=open[3], comment="반등 숏 " + str.tostring(n + 1))
+
+// ── 익절 ──
+tpBody = body * (n > 1 ? tpRed : 1.0)
+if strategy.position_size > 0
+    strategy.exit("TP-L", from_entry="L", limit=strategy.position_avg_price + tpBody)
+if strategy.position_size < 0
+    strategy.exit("TP-S", from_entry="S", limit=strategy.position_avg_price - tpBody)
+
+// ── 표시 ──
+plot(strategy.position_size != 0 ? strategy.position_avg_price : na, "평단", color.orange, 2, plot.style_linebr)
+plot(strategy.position_size > 0 ? strategy.position_avg_price + tpBody : strategy.position_size < 0 ? strategy.position_avg_price - tpBody : na, "익절가", color.blue, 2, plot.style_linebr)
+plotshape(longSig, "롱 신호", shape.triangleup, location.belowbar, color.green, size=size.tiny)
+plotshape(shortSig, "숏 신호", shape.triangledown, location.abovebar, color.red, size=size.tiny)
